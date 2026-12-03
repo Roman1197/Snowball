@@ -135,9 +135,8 @@ fun GameScreen(session: GameSession, onExit: () -> Unit) {
 
     // Пока идёт анимация перемещения, показываем состояние ДО него и двигаем человечка вручную
     val state = remember(events, shown) { replay(events.take(shown ?: events.size)) }
-    val online = session.myTeam != null
-    val waitingGuest = online && room != null && room.guestId == null
-    val controlTeam = session.myTeam ?: state.turn
+    val waitingGuest = room != null && room.guestId == null
+    val controlTeam = session.myTeam
     val canAct = room != null && !waitingGuest && state.winner == null && flying == null && moving == null &&
         !pending && shown == events.size && controlTeam == state.turn
     val flip = session.myTeam == Team.GUEST
@@ -257,19 +256,15 @@ fun GameScreen(session: GameSession, onExit: () -> Unit) {
                 ui is RoomUi.Loading -> "Подключение…"
                 waitingGuest -> "Ждём соперника"
                 state.winner != null -> ""
-                !online -> "Ход: ${teamName(state.turn)}"
                 state.turn == session.myTeam -> "Ваш ход!"
-                else -> "Ход соперника…"
+                else -> "Ход ${session.opponentLabel}…"
             }
             Text(
                 status, fontWeight = FontWeight.Bold, fontSize = 18.sp,
-                color = if (!online) teamColor(state.turn)
-                else if (state.turn == session.myTeam) Ice else Color.DarkGray,
+                color = if (state.turn == session.myTeam) Ice else Color.DarkGray,
             )
             Spacer(Modifier.weight(1f))
-            session.myTeam?.let {
-                Text("Вы: ${teamName(it)}", color = teamColor(it), fontWeight = FontWeight.SemiBold)
-            }
+            Text("Вы: ${teamName(session.myTeam)}", color = teamColor(session.myTeam), fontWeight = FontWeight.SemiBold)
         }
 
         // Нижняя панель: режим хода
@@ -333,7 +328,6 @@ fun GameScreen(session: GameSession, onExit: () -> Unit) {
             )
             winner != null && flying == null && banner == null -> {
                 val title = when {
-                    !online -> "Победили ${teamName(winner)}!"
                     winner == session.myTeam -> "Победа! 🏆"
                     else -> "Поражение ☃"
                 }

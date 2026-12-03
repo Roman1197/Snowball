@@ -26,13 +26,13 @@ import kotlinx.coroutines.flow.map
 class FirebaseLobby(private val playerId: String) {
 
     // Ленивое создание: без настроенного Firebase приложение всё равно запустится,
-    // и будет работать режим «вдвоём на одном телефоне».
+    // и будет работать игра против компьютера.
     private val db by lazy { Firebase.database }
 
     private fun roomRef(code: String) = try {
         db.reference("rooms/$code")
     } catch (e: Throwable) {
-        error("Firebase ещё не настроен — пока доступна игра вдвоём на одном телефоне")
+        error("Firebase ещё не настроен — пока доступна игра против компьютера")
     }
 
     suspend fun createRoom(): GameSession {

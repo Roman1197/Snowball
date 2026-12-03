@@ -15,7 +15,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.snowballs.net.FirebaseLobby
 import com.snowballs.net.GameSession
-import com.snowballs.net.LocalSession
+import com.snowballs.game.Difficulty
+import com.snowballs.net.AiSession
 import com.snowballs.net.randomId
 import kotlinx.coroutines.launch
 
@@ -53,6 +54,7 @@ private fun MenuScreen(lobby: FirebaseLobby, onStart: (GameSession) -> Unit) {
     var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var difficulty by remember { mutableStateOf(Difficulty.NORMAL) }
 
     fun run(block: suspend () -> GameSession) {
         busy = true; error = null
@@ -82,7 +84,28 @@ private fun MenuScreen(lobby: FirebaseLobby, onStart: (GameSession) -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
 
-            Button(onClick = { run { lobby.createRoom() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            // --- Против компьютера ---
+            Text("Против компьютера", fontWeight = FontWeight.Bold, color = Ice)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Difficulty.entries.forEach { d ->
+                    FilterChip(
+                        selected = difficulty == d,
+                        onClick = { difficulty = d },
+                        label = { Text(d.title) },
+                    )
+                }
+            }
+            Button(onClick = { onStart(AiSession(difficulty)) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text("Играть против компьютера")
+            }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+
+            // --- Онлайн ---
+            Text("Онлайн с другом", fontWeight = FontWeight.Bold, color = Ice)
+            OutlinedButton(onClick = { run { lobby.createRoom() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                 Text("Создать онлайн-игру")
             }
 
@@ -98,10 +121,6 @@ private fun MenuScreen(lobby: FirebaseLobby, onStart: (GameSession) -> Unit) {
                 Button(onClick = { run { lobby.joinRoom(code) } }, enabled = !busy && code.length == 4) {
                     Text("Войти")
                 }
-            }
-
-            OutlinedButton(onClick = { onStart(LocalSession()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                Text("Вдвоём на одном телефоне")
             }
 
             if (busy) CircularProgressIndicator()

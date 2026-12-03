@@ -32,7 +32,7 @@ jobs:
             echo "$GOOGLE_SERVICES_JSON" > composeApp/google-services.json
             echo "google-services.json добавлен"
           else
-            echo "Секрета нет — собираем без Firebase (работает режим на одном телефоне)"
+            echo "Секрета нет — собираем без Firebase (работает игра против компьютера)"
           fi
 
       - name: Build debug APK
