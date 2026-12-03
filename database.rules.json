@@ -3,12 +3,7 @@
     "rooms": {
       "$code": {
         ".read": true,
-        ".write": true,
-        "events": {
-          "$e": {
-            ".validate": "newData.hasChildren(['type','fighter','by']) && (newData.child('type').val() == 'move' || newData.child('type').val() == 'throw')"
-          }
-        }
+        ".write": true
       }
     }
   }

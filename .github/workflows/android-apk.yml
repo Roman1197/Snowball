@@ -37,8 +37,20 @@ jobs:
 
       - name: Build debug APK
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew :composeApp:assembleDebug --stacktrace
+          ./gradlew :composeApp:assembleDebug 2>&1 | tee build.log
+
+      # Если сборка упала — лог доступен публично в релизе ci-log
+      - name: Publish build log on failure
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ci-log
+          name: CI build log
+          prerelease: true
+          make_latest: false
+          files: build.log
 
       - name: Rename APK
         run: cp composeApp/build/outputs/apk/debug/composeApp-debug.apk snowballs.apk

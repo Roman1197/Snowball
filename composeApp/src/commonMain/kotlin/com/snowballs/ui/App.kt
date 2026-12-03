@@ -78,8 +78,8 @@ private fun MenuScreen(lobby: FirebaseLobby, onStart: (GameSession) -> Unit) {
         ) {
             Text("❄ Снежки ❄", fontSize = 42.sp, fontWeight = FontWeight.Black, color = Ice)
             Text(
-                "Зажми человечка, оттяни палец назад и отпусти. " +
-                    "Чем сильнее оттянешь — тем дальше и больнее снежок. В голову — двойной урон!",
+                "Зажми своего человечка: тащи — он бегает, держи — копится сила, отпусти — снежок летит. " +
+                    "Стрелка показывает, куда долетит. В голову — двойной урон!",
                 fontSize = 14.sp, color = Color.DarkGray,
             )
             Spacer(Modifier.height(8.dp))

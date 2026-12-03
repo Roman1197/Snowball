@@ -1,12 +1,9 @@
 package com.snowballs.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -18,32 +15,28 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.snowballs.game.*
 import com.snowballs.net.GameSession
-import com.snowballs.net.RoomSnapshot
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import com.snowballs.net.Remote
+import com.snowballs.net.SessionStatus
+import com.snowballs.net.randomId
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sin
-
-private sealed interface RoomUi {
-    data object Loading : RoomUi
-    data class Ready(val room: RoomSnapshot) : RoomUi
-    data class Gone(val reason: String) : RoomUi
-}
-
-private enum class Mode { THROW, MOVE }
 
 /** Пересчёт координат поля в экранные и обратно. Гостю поле переворачивается. */
 private class Viewport(w: Float, h: Float, val flip: Boolean) {
@@ -68,181 +61,133 @@ private class Viewport(w: Float, h: Float, val flip: Boolean) {
     fun len(v: Double) = (v * s).toFloat()
 }
 
+/** Состояние пальца. Обычный класс, а не State: экран и так перерисовывается каждый кадр. */
+private class Touch {
+    var id: Int? = null
+    var target: Pt? = null   // куда тянем человечка
+    var grabDx = 0.0         // смещение пальца от центра человечка
+    var grabDy = 0.0
+    var charge = 0.0         // 0..1
+}
+
 private fun teamColor(t: Team) = if (t == Team.HOST) TeamRed else TeamBlue
 private fun teamName(t: Team) = if (t == Team.HOST) "красные" else "синие"
 
 @Composable
 fun GameScreen(session: GameSession, onExit: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val engine = remember(session) { GameEngine(session.myTeam, session.judgeAll) }
+    val touch = remember { Touch() }
+    val textMeasurer = rememberTextMeasurer()
 
-    val ui by produceState<RoomUi>(RoomUi.Loading, session) {
+    val status by produceState<SessionStatus>(
+        if (session.judgeAll) SessionStatus.Playing else SessionStatus.Waiting("…"), session,
+    ) {
         try {
-            session.room.collect { value = if (it == null) RoomUi.Gone("Комната закрыта") else RoomUi.Ready(it) }
+            session.status.collect { value = it }
         } catch (e: Throwable) {
-            value = RoomUi.Gone(e.message ?: "Ошибка соединения")
+            value = SessionStatus.Gone(e.message ?: "Ошибка соединения")
         }
     }
-    val room = (ui as? RoomUi.Ready)?.room
-    val events = room?.events ?: emptyList()
+    val playing = status is SessionStatus.Playing
 
-    // Сколько событий уже показано (анимировано). null — ещё не синхронизировались.
-    var shown by remember { mutableStateOf<Int?>(null) }
-    var flying by remember { mutableStateOf<ThrowResult?>(null) }
-    var moving by remember { mutableStateOf<MoveResult?>(null) }
-    val progress = remember { Animatable(0f) }
-    var banner by remember { mutableStateOf<String?>(null) }
-    var hitId by remember { mutableStateOf<Int?>(null) }
-    var pending by remember { mutableStateOf(false) }
+    var frame by remember { mutableStateOf(0L) }
+    var winner by remember { mutableStateOf<Team?>(null) }
+    var showHint by remember { mutableStateOf(true) }
 
-    LaunchedEffect(room != null, events.size) {
-        pending = false
-        if (room == null) return@LaunchedEffect
-        if (shown == null) { shown = events.size; return@LaunchedEffect } // зашли в идущую игру — без анимации
-        while ((shown ?: 0) < events.size) {
-            val idx = shown ?: 0
-            val st = step(replay(events.take(idx)), events[idx])
-            val mv = st?.move
-            val res = st?.throwResult
-            when {
-                mv != null -> {
-                    moving = mv
-                    progress.snapTo(0f)
-                    progress.animateTo(1f, tween(350, easing = FastOutSlowInEasing))
-                    moving = null
-                    shown = idx + 1
+    // События от соперника
+    LaunchedEffect(session) {
+        runCatching {
+            session.remote.collect { r ->
+                when (r) {
+                    is Remote.Pos -> engine.setRemotePos(r.id, r.x, r.y)
+                    is Remote.BallThrown -> engine.addRemoteBall(r.id, r.owner, r.x, r.y, r.dirX, r.dirY, r.power)
+                    is Remote.HitMsg -> engine.applyHit(r.hit)
                 }
-                res != null -> {
-                    flying = res
-                    progress.snapTo(0f)
-                    progress.animateTo(1f, tween((300 + res.distance * 0.45).toInt(), easing = LinearEasing))
-                    flying = null
-                    shown = idx + 1
-                    hitId = res.targetId
-                    banner = when {
-                        res.targetId != null && res.headshot -> "В ГОЛОВУ! −${res.damage}"
-                        res.targetId != null -> "Попал! −${res.damage}"
-                        res.hitPile -> "В сугроб!"
-                        else -> "Мимо!"
+            }
+        }
+    }
+
+    // Игровой цикл: каждый кадр
+    LaunchedEffect(session, playing) {
+        if (!playing) return@LaunchedEffect
+        var last = withFrameNanos { it }
+        while (true) {
+            val now = withFrameNanos { it }
+            val dt = ((now - last) / 1e9).coerceIn(0.0, 0.05)
+            last = now
+
+            touch.id?.let { id ->
+                if (!engine.alive(id) || engine.winner != null) {
+                    touch.id = null
+                } else {
+                    if (engine.canThrow(id)) touch.charge = min(touch.charge + dt / CHARGE_TIME, 1.0)
+                    touch.target?.let { t ->
+                        if (engine.moveToward(id, t.x, t.y, dt)) session.sendPos(id, engine.pos[id])
                     }
-                    delay(800)
-                    hitId = null
-                    banner = null
                 }
-                else -> shown = idx + 1
             }
+            session.tick(engine, dt)
+            engine.update(dt).forEach { session.sendHit(it) }
+            winner = engine.winner
+            frame = now
         }
     }
 
-    // Пока идёт анимация перемещения, показываем состояние ДО него и двигаем человечка вручную
-    val state = remember(events, shown) { replay(events.take(shown ?: events.size)) }
-    val waitingGuest = room != null && room.guestId == null
-    val controlTeam = session.myTeam
-    val canAct = room != null && !waitingGuest && state.winner == null && flying == null && moving == null &&
-        !pending && shown == events.size && controlTeam == state.turn
     val flip = session.myTeam == Team.GUEST
-
-    var mode by remember { mutableStateOf(Mode.THROW) }
-    LaunchedEffect(state.turn, state.movedThisTurn) { mode = Mode.THROW }
-
-    // Палец: какой человечек выбран и где палец (в координатах поля)
-    var dragId by remember { mutableStateOf<Int?>(null) }
-    var dragMode by remember { mutableStateOf(Mode.THROW) }
-    var finger by remember { mutableStateOf(Pt(0.0, 0.0)) }
-
-    val canActRef = rememberUpdatedState(canAct)
-    val stateRef = rememberUpdatedState(state)
-    val controlRef = rememberUpdatedState(controlTeam)
-    val modeRef = rememberUpdatedState(mode)
-
-    fun aimPower(): Double {
-        val p = state.posOf(dragId ?: return 0.0)
-        return min(hypot(p.x - finger.x, p.y - finger.y) / MAX_DRAG, 1.0)
-    }
-
-    fun send(e: GameEvent) {
-        pending = true
-        scope.launch {
-            try { session.sendEvent(e) }
-            catch (ex: Throwable) { pending = false; banner = "Не отправилось: ${ex.message}" }
-        }
-    }
-
-    fun release() {
-        val id = dragId ?: return
-        dragId = null
-        if (!canActRef.value) return
-        val s = stateRef.value
-        when (dragMode) {
-            Mode.MOVE -> {
-                val to = moveTarget(s, id, finger.x, finger.y) ?: return
-                val from = s.posOf(id)
-                if (hypot(to.x - from.x, to.y - from.y) < 5) return
-                send(GameEvent(type = TYPE_MOVE, fighter = id, x = to.x, y = to.y))
-            }
-            Mode.THROW -> {
-                val p = s.posOf(id)
-                val vx = p.x - finger.x
-                val vy = p.y - finger.y
-                val power = min(hypot(vx, vy) / MAX_DRAG, 1.0)
-                if (power < MIN_POWER) return
-                send(GameEvent(type = TYPE_THROW, fighter = id, dirX = vx, dirY = vy, power = power))
-            }
-        }
-    }
+    val playingRef = rememberUpdatedState(playing)
 
     Box(Modifier.fillMaxSize().background(Color(0xFFCFE5FA))) {
         Canvas(
-            Modifier.fillMaxSize().safeDrawingPadding().padding(top = 56.dp, bottom = 72.dp)
+            Modifier.fillMaxSize().safeDrawingPadding().padding(top = 56.dp)
                 .pointerInput(flip) {
-                    detectDragGestures(
-                        onDragStart = { pos ->
-                            if (!canActRef.value) return@detectDragGestures
-                            val vp = Viewport(size.width.toFloat(), size.height.toFloat(), flip)
-                            val w = vp.toWorld(pos)
-                            val s = stateRef.value
-                            val f = FIGHTERS
-                                .filter { it.team == controlRef.value && s.alive(it.id) }
-                                .minByOrNull { hypot(s.posOf(it.id).x - w.x, s.posOf(it.id).y - w.y) }
-                            if (f != null && hypot(s.posOf(f.id).x - w.x, s.posOf(f.id).y - w.y) < BODY_R * 2) {
-                                dragId = f.id
-                                dragMode = modeRef.value
-                                finger = w
-                            }
-                        },
-                        onDrag = { change, _ ->
-                            if (dragId != null) {
-                                change.consume()
-                                val vp = Viewport(size.width.toFloat(), size.height.toFloat(), flip)
-                                finger = vp.toWorld(change.position)
-                            }
-                        },
-                        onDragEnd = { release() },
-                        onDragCancel = { dragId = null },
-                    )
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        if (!playingRef.value || engine.winner != null) return@awaitEachGesture
+                        val vp = Viewport(size.width.toFloat(), size.height.toFloat(), flip)
+                        val w = vp.toWorld(down.position)
+                        val f = FIGHTERS
+                            .filter { it.team == session.myTeam && engine.alive(it.id) }
+                            .minByOrNull { hypot(engine.pos[it.id].x - w.x, engine.pos[it.id].y - w.y) }
+                            ?: return@awaitEachGesture
+                        val p = engine.pos[f.id]
+                        if (hypot(p.x - w.x, p.y - w.y) > BODY_R * 2) return@awaitEachGesture
+
+                        down.consume()
+                        showHint = false
+                        touch.id = f.id
+                        touch.charge = 0.0
+                        touch.grabDx = p.x - w.x
+                        touch.grabDy = p.y - w.y
+                        touch.target = null
+
+                        // Тянем, пока палец на экране
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!c.pressed) break
+                            c.consume()
+                            val fw = vp.toWorld(c.position)
+                            touch.target = Pt(fw.x + touch.grabDx, fw.y + touch.grabDy)
+                        }
+
+                        // Отпустили — бросок
+                        val id = touch.id
+                        val power = touch.charge
+                        touch.id = null
+                        touch.target = null
+                        if (id != null) {
+                            engine.throwBall(id, power, randomId(10))?.let { session.sendBall(it) }
+                        }
+                    }
                 },
         ) {
+            frame // подписка на перерисовку каждый кадр
             val vp = Viewport(size.width, size.height, flip)
             drawField(vp)
-
-            // позиции для рисования (с учётом анимации перемещения)
-            val p = progress.value
-            val pos: (Int) -> Pt = { id ->
-                val m = moving
-                if (m != null && m.fighter == id) {
-                    Pt(m.from.x + (m.to.x - m.from.x) * p, m.from.y + (m.to.y - m.from.y) * p)
-                } else state.posOf(id)
-            }
-
-            val highlight = if (canAct) controlTeam else null
-            drawFighters(vp, state, pos, highlight, hitId, hideId = if (dragMode == Mode.MOVE) dragId else null)
-
-            dragId?.let { id ->
-                when (dragMode) {
-                    Mode.THROW -> drawAim(vp, state.posOf(id), finger, aimPower())
-                    Mode.MOVE -> drawMoveGhost(vp, state, id, finger)
-                }
-            }
-            flying?.let { drawSnowball(vp, it, p) }
+            touch.id?.let { drawThrowArrow(vp, engine, it, touch.charge) }
+            drawFighters(vp, engine, session.myTeam, touch.id)
+            engine.balls.forEach { drawSnowball(vp, it) }
+            engine.popups.forEach { drawPopup(vp, textMeasurer, it) }
         }
 
         // Верхняя панель
@@ -252,99 +197,37 @@ fun GameScreen(session: GameSession, onExit: () -> Unit) {
         ) {
             TextButton(onClick = onExit) { Text("← Меню") }
             Spacer(Modifier.weight(1f))
-            val status = when {
-                ui is RoomUi.Loading -> "Подключение…"
-                waitingGuest -> "Ждём соперника"
-                state.winner != null -> ""
-                state.turn == session.myTeam -> "Ваш ход!"
-                else -> "Ход ${session.opponentLabel}…"
-            }
             Text(
-                status, fontWeight = FontWeight.Bold, fontSize = 18.sp,
-                color = if (state.turn == session.myTeam) Ice else Color.DarkGray,
+                "Вы: ${teamName(session.myTeam)} · против: ${session.opponentLabel}",
+                color = teamColor(session.myTeam), fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.weight(1f))
-            Text("Вы: ${teamName(session.myTeam)}", color = teamColor(session.myTeam), fontWeight = FontWeight.SemiBold)
         }
 
-        // Нижняя панель: режим хода
-        Row(
-            Modifier.align(Alignment.BottomCenter).safeDrawingPadding().fillMaxWidth()
-                .height(72.dp).padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val moveEnabled = canAct && !state.movedThisTurn
-            val moveSelected = mode == Mode.MOVE && moveEnabled
-            ModeButton(
-                text = if (state.movedThisTurn && canAct) "🏃 Уже двигали" else "🏃 Двигать",
-                selected = moveSelected, enabled = moveEnabled,
-                modifier = Modifier.weight(1f),
-            ) { mode = Mode.MOVE }
-            ModeButton("❄ Бросать", selected = !moveSelected, enabled = canAct, modifier = Modifier.weight(1f)) {
-                mode = Mode.THROW
-            }
-        }
-
-        // Подсказка во время жеста
-        val hint = when {
-            dragId != null && dragMode == Mode.THROW -> aimPower().let {
-                if (it < MIN_POWER) "Тяни сильнее" else "Сила ${(it * 100).roundToInt()}%"
-            }
-            dragId != null && dragMode == Mode.MOVE ->
-                if (moveTarget(state, dragId!!, finger.x, finger.y) == null) "Здесь тесно" else "Отпусти, чтобы встать сюда"
-            canAct && mode == Mode.MOVE -> "Перетащи человечка (один раз за ход)"
-            else -> null
-        }
-        hint?.let {
+        if (showHint && playing) {
             Text(
-                it,
-                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 80.dp)
-                    .background(Color.White.copy(alpha = 0.85f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                "Зажми своего человечка.\nТащи — он бегает, держи — копится сила.\nОтпусти — бросок!",
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 24.dp)
+                    .background(Color.White.copy(alpha = 0.9f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 fontWeight = FontWeight.Bold,
             )
         }
 
-        banner?.let {
-            Text(
-                it,
-                Modifier.align(Alignment.Center)
-                    .background(Color.White.copy(alpha = 0.9f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 24.dp, vertical = 12.dp),
-                fontSize = 30.sp, fontWeight = FontWeight.Black,
-                color = if (it.startsWith("В ГОЛОВУ")) TeamRed else Ice,
-            )
-        }
-
-        val gone = ui as? RoomUi.Gone
-        val winner = state.winner
-        when {
-            gone != null -> InfoCard("Игра окончена", gone.reason, "В меню", onExit)
-            waitingGuest -> InfoCard(
-                "Код комнаты: ${room?.code}",
+        when (val st = status) {
+            is SessionStatus.Gone -> InfoCard("Игра окончена", st.reason, "В меню", onExit)
+            is SessionStatus.Waiting -> InfoCard(
+                "Код комнаты: ${st.code}",
                 "Скажите этот код другу — пусть нажмёт «Войти» и введёт его.",
                 "Отмена", onExit,
             )
-            winner != null && flying == null && banner == null -> {
-                val title = when {
-                    winner == session.myTeam -> "Победа! 🏆"
-                    else -> "Поражение ☃"
-                }
-                InfoCard(title, "Бросков в игре: ${state.validThrows}", "В меню", onExit)
+            SessionStatus.Playing -> winner?.let { w ->
+                InfoCard(
+                    if (w == session.myTeam) "Победа! 🏆" else "Поражение ☃",
+                    if (w == session.myTeam) "Все соперники засыпаны снегом" else "Попробуй ещё раз",
+                    "В меню", onExit,
+                )
             }
         }
-    }
-}
-
-@Composable
-private fun ModeButton(
-    text: String, selected: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit,
-) {
-    if (selected) {
-        Button(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxHeight()) { Text(text) }
-    } else {
-        OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxHeight()) { Text(text) }
     }
 }
 
@@ -390,35 +273,38 @@ private fun DrawScope.drawField(vp: Viewport) {
     }
 }
 
-private fun DrawScope.drawKid(vp: Viewport, c: Offset, color: Color, alpha: Float = 1f) {
-    drawCircle(Color(0x33000000), vp.len(BODY_R), c + Offset(5f, 8f), alpha = alpha)  // тень
-    drawCircle(color, vp.len(BODY_R), c, alpha = alpha)                                // тело (плечи)
-    drawCircle(Color(0x33000000), vp.len(BODY_R), c, style = Stroke(3f), alpha = alpha)
-    drawCircle(Color(0xFFF2C9A0), vp.len(HEAD_R), c, alpha = alpha)                    // голова
-    drawCircle(lerp(color, Color.Black, 0.25f), vp.len(HEAD_R * 0.78), c, alpha = alpha) // шапка
-    drawCircle(Color.White, vp.len(7.0), c, alpha = alpha)                             // помпон
+private fun DrawScope.drawKid(vp: Viewport, c: Offset, color: Color) {
+    drawCircle(Color(0x33000000), vp.len(BODY_R), c + Offset(5f, 8f))   // тень
+    drawCircle(color, vp.len(BODY_R), c)                                // тело (плечи)
+    drawCircle(Color(0x33000000), vp.len(BODY_R), c, style = Stroke(3f))
+    drawCircle(Color(0xFFF2C9A0), vp.len(HEAD_R), c)                    // голова
+    drawCircle(lerp(color, Color.Black, 0.25f), vp.len(HEAD_R * 0.78), c) // шапка
+    drawCircle(Color.White, vp.len(7.0), c)                             // помпон
 }
 
-private fun DrawScope.drawFighters(
-    vp: Viewport, state: GameState, pos: (Int) -> Pt, active: Team?, hitId: Int?, hideId: Int?,
-) {
+private fun DrawScope.drawFighters(vp: Viewport, e: GameEngine, myTeam: Team, selected: Int?) {
     for (f in FIGHTERS) {
-        val c = vp.toScreen(pos(f.id))
-        val hp = state.hp[f.id] ?: 0
+        val c = vp.toScreen(e.pos[f.id])
+        val hp = e.hp[f.id]
         val alive = hp > 0
         val color = if (alive) teamColor(f.team) else Color(0xFFB0B8C0)
 
-        if (alive && f.team == active) {
-            drawCircle(Color(0x66FFC83D), vp.len(BODY_R + 16), c)
-        }
-        // во время перетаскивания оригинал полупрозрачный, а "призрак" рисуется отдельно
-        drawKid(vp, c, color, alpha = if (f.id == hideId) 0.35f else 1f)
+        if (f.id == selected) drawCircle(Color(0x88FFC83D), vp.len(BODY_R + 18), c)
+        drawKid(vp, c, color)
 
         if (!alive) {
-            drawCircle(Color.White.copy(alpha = 0.8f), vp.len(BODY_R * 0.7), c + Offset(vp.len(10.0), vp.len(6.0)))
+            // засыпан снегом
+            drawCircle(Color.White.copy(alpha = 0.85f), vp.len(BODY_R * 0.75), c + Offset(vp.len(8.0), vp.len(6.0)))
+            continue
         }
-        if (f.id == hitId) {
-            drawCircle(Color(0xCCFF3B30), vp.len(BODY_R + 10), c, style = Stroke(8f))
+        // перезарядка своих: дуга, которая заполняется
+        if (f.team == myTeam && e.cooldown[f.id] > 0) {
+            val k = (e.cooldown[f.id] / THROW_COOLDOWN).toFloat()
+            val r = vp.len(BODY_R + 8)
+            drawArc(
+                Color(0x99FFFFFF), -90f, 360f * k, useCenter = false,
+                topLeft = c - Offset(r, r), size = Size(r * 2, r * 2), style = Stroke(6f),
+            )
         }
 
         // Полоска жизни — всегда над человечком на экране
@@ -431,49 +317,67 @@ private fun DrawScope.drawFighters(
     }
 }
 
-private fun DrawScope.drawMoveGhost(vp: Viewport, state: GameState, id: Int, finger: Pt) {
-    val from = state.posOf(id)
-    // круг, в пределах которого можно двигаться
-    drawCircle(
-        Color(0x553C78C8), vp.len(MOVE_LIMIT), vp.toScreen(from),
-        style = Stroke(3f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))),
-    )
-    val to = moveTarget(state, id, finger.x, finger.y)
-    if (to == null) {
-        drawCircle(Color(0x66FF3B30), vp.len(BODY_R), vp.toScreen(finger))
-        return
-    }
-    drawLine(Color(0x663C78C8), vp.toScreen(from), vp.toScreen(to), strokeWidth = 5f)
-    drawKid(vp, vp.toScreen(to), teamColor(FIGHTERS[id].team), alpha = 0.85f)
-}
+/** Стрелка полёта: от человечка вперёд до точки, куда упадёт снежок при текущей силе. */
+private fun DrawScope.drawThrowArrow(vp: Viewport, e: GameEngine, id: Int, charge: Double) {
+    val team = FIGHTERS[id].team
+    val p = e.pos[id]
+    val dir = team.forward
+    val startY = p.y + dir * (BODY_R + BALL_R + 2)
+    val power = maxOf(charge, 0.0)
+    val endY = (startY + dir * rangeFor(power)).coerceIn(0.0, Field.H)
+    val maxY = (startY + dir * rangeFor(1.0)).coerceIn(0.0, Field.H)
 
-private fun DrawScope.drawAim(vp: Viewport, from: Pt, finger: Pt, power: Double) {
-    val c = vp.toScreen(from)
-    val f = vp.toScreen(finger)
-    // "резинка" от человечка к пальцу
-    drawLine(Color(0x99555555), c, f, strokeWidth = 6f)
-    drawCircle(Color.White, vp.len(BALL_R), f)
-    drawCircle(Color.Gray, vp.len(BALL_R), f, style = Stroke(2f))
-    if (power < MIN_POWER) return
-    // направление броска — в обратную сторону
-    val dx = from.x - finger.x
-    val dy = from.y - finger.y
-    val n = hypot(dx, dy)
-    val len = rangeFor(power) * 0.4
-    val end = vp.toScreen(from.x + dx / n * len, from.y + dy / n * len)
+    val start = vp.toScreen(p.x, startY)
+    val end = vp.toScreen(p.x, endY)
+    val color = if (power < MIN_POWER) Color(0x88888888)
+    else lerp(Color(0xFF43A047), Color(0xFFE53935), power.toFloat())
+
+    // бледная линия до максимальной дальности
     drawLine(
-        lerp(Color(0xFF43A047), Color(0xFFE53935), power.toFloat()), c, end,
-        strokeWidth = 8f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 12f)),
+        Color(0x333C78C8), start, vp.toScreen(p.x, maxY), strokeWidth = vp.len(BALL_R * 2),
+        cap = StrokeCap.Round,
     )
+    // текущая дальность
+    drawLine(
+        color, start, end, strokeWidth = 10f, cap = StrokeCap.Round,
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(22f, 14f)),
+    )
+    // наконечник стрелки
+    val back = vp.toScreen(p.x - 26, endY - dir * 36)
+    val back2 = vp.toScreen(p.x + 26, endY - dir * 36)
+    drawLine(color, end, back, strokeWidth = 10f, cap = StrokeCap.Round)
+    drawLine(color, end, back2, strokeWidth = 10f, cap = StrokeCap.Round)
+    // куда упадёт
+    drawCircle(color, vp.len(BALL_R + 6), end, style = Stroke(4f))
+
+    // шкала силы под человечком
+    val c = vp.toScreen(p)
+    val w = vp.len(120.0)
+    val h = vp.len(16.0)
+    val top = Offset(c.x - w / 2, c.y + vp.len(BODY_R + 14))
+    drawRect(Color(0x55000000), top, Size(w, h))
+    drawRect(color, top, Size(w * power.toFloat(), h))
 }
 
-private fun DrawScope.drawSnowball(vp: Viewport, r: ThrowResult, p: Float) {
-    val d = r.distance * p
-    val ground = vp.toScreen(r.startX + r.dirX * d, r.startY + r.dirY * d)
+private fun DrawScope.drawSnowball(vp: Viewport, b: Ball) {
+    val p = b.progress.toFloat()
+    val ground = vp.toScreen(b.x, b.y)
     val arc = sin(PI * p).toFloat()
-    drawCircle(Color(0x33000000), vp.len(BALL_R) * (1f - 0.3f * arc), ground)          // тень на снегу
-    val ball = ground - Offset(0f, vp.len(70.0) * arc)                                   // снежок в воздухе
+    drawCircle(Color(0x33000000), vp.len(BALL_R) * (1f - 0.3f * arc), ground)   // тень на снегу
+    val ball = ground - Offset(0f, vp.len(60.0) * arc)                            // снежок в воздухе
     val rad = vp.len(BALL_R) * (1f + 0.5f * arc)
     drawCircle(Color.White, rad, ball)
     drawCircle(Color(0xFF9CC4EA), rad, ball, style = Stroke(3f))
+}
+
+private fun DrawScope.drawPopup(vp: Viewport, tm: TextMeasurer, p: Popup) {
+    val alpha = (1.0 - p.age / 1.2).toFloat().coerceIn(0f, 1f)
+    val c = vp.toScreen(p.x, p.y) - Offset(0f, vp.len(90.0 + p.age * 120))
+    val style = TextStyle(
+        color = (if (p.bad) Color(0xFFE53935) else Color(0xFF1E6FB8)).copy(alpha = alpha),
+        fontSize = if (p.text.startsWith("В ГОЛОВУ")) 22.sp else 26.sp,
+        fontWeight = FontWeight.Black,
+    )
+    val layout = tm.measure(p.text, style)
+    drawText(layout, topLeft = c - Offset(layout.size.width / 2f, layout.size.height / 2f))
 }
