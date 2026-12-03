@@ -52,8 +52,19 @@ android {
         applicationId = "com.snowballs"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        // Номер сборки CI — каждая новая APK ставится поверх старой
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+    }
+    // Постоянный debug-ключ в репозитории: без него CI каждый раз создаёт новый ключ,
+    // и Android отказывается ставить обновление поверх. Ключ не секретный (только для тестов).
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
