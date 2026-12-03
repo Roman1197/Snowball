@@ -1,0 +1,9 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+composeApp/google-services.json
+iosApp/iosApp/GoogleService-Info.plist
+xcuserdata/
