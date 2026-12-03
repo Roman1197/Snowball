@@ -26,11 +26,11 @@ const val BALL_R = 14.0
 const val MAX_HP = 100
 const val HEADSHOT_MULT = 2
 const val HALF_MARGIN = 20.0     // отступ от центральной линии
-const val CHARGE_TIME = 1.2      // секунд от нуля до полной силы
+const val CHARGE_TIME = 1.0      // секунд от нуля до полной силы
 const val MIN_POWER = 0.15       // слабее — бросок не получается
-const val THROW_COOLDOWN = 0.7   // перезарядка человечка, секунд
-const val BALL_SPEED = 1500.0    // единиц поля в секунду
-const val MOVE_SPEED = 900.0
+const val THROW_COOLDOWN = 0.55  // перезарядка человечка, секунд
+const val BALL_SPEED = 1900.0    // единиц поля в секунду
+const val MOVE_SPEED = 1100.0
 
 enum class Team {
     HOST, GUEST;
